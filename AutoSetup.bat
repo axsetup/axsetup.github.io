@@ -5,7 +5,7 @@ powershell -NoProfile -STA -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::C
 if not errorlevel 77 pause
 exit /b
 #>
-$Version        = '12-23 v3'
+$Version        = '12-23 v4'
 Write-Host "AutoSetup $Version - 시작합니다. 잘 끝나면 이 창은 저절로 닫힙니다."
 # ================= 설정 (필요하면 여기만 고치세요) =================
 $PasswordPrefix = 'Axedu'
@@ -31,11 +31,36 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int t, bool r);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    public static bool IsAt(IntPtr h, int x, int y, int w, int t) {
+        RECT r; if (!GetWindowRect(h, out r)) return false;
+        return Math.Abs(r.Left - x) < 30 && Math.Abs(r.Top - y) < 30
+            && Math.Abs(r.Right - r.Left - w) < 60 && Math.Abs(r.Bottom - r.Top - t) < 60;
+    }
+    // 크롬 창에 딸린 안내 팝업(탭 그룹 저장 안내 등)을 수락하지 않고 닫기만 함. 주소 말풍선처럼 작은 것은 둠
+    public static int ClosePopups(IntPtr main) {
+        int n = 0;
+        EnumWindows(delegate (IntPtr h, IntPtr l) {
+            var s = new StringBuilder(64); GetClassName(h, s, 64);
+            RECT r;
+            if (h != main && IsWindowVisible(h) && s.ToString().StartsWith("Chrome_WidgetWin_")
+                && GetWindow(h, 4) != IntPtr.Zero && GetAncestor(h, 3) == main
+                && GetWindowRect(h, out r) && r.Right - r.Left >= 200 && r.Bottom - r.Top >= 80) {
+                PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero); n++;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return n;
+    }
     public static List<IntPtr> ChromeWindows() {
         var list = new List<IntPtr>();
         EnumWindows(delegate (IntPtr h, IntPtr l) {
             var s = new StringBuilder(64); GetClassName(h, s, 64);
-            if (IsWindowVisible(h) && s.ToString() == "Chrome_WidgetWin_1") {
+            if (IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero && s.ToString() == "Chrome_WidgetWin_1") {
                 uint pid; GetWindowThreadProcessId(h, out pid);
                 try { if (System.Diagnostics.Process.GetProcessById((int)pid).ProcessName == "chrome") list.Add(h); } catch { }
             }
@@ -127,16 +152,30 @@ function Test-GoogleLoginUrl($Window) {
 }
 
 function Invoke-GeminiLogin($h, [string]$Id, [string]$Password) {
-    $typedId = $false; $clickedNext = $false
+    $typedId = $false; $clickedNext = $false; $closed = 0
+    $AE = [System.Windows.Automation.AutomationElement]
+    $isPw = New-Object System.Windows.Automation.PropertyCondition($AE::IsPasswordProperty, $true)
+    $isId = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, 'identifierId')
     $deadline = (Get-Date).AddSeconds(180)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 700
         try {
+            if ($closed -lt 20) {
+                $n = [Win]::ClosePopups($h)
+                if ($n) { $closed += $n; Write-Host '    크롬 안내 팝업을 닫았습니다.'; continue }
+            }
             if ([Win]::GetForegroundWindow() -ne $h) { [System.Windows.Forms.SendKeys]::SendWait('%'); [void][Win]::SetForegroundWindow($h); continue }
             $win = [System.Windows.Automation.AutomationElement]::FromHandle($h)
             if ($win.Current.Name -match 'Gemini' -and -not (Test-GoogleLoginUrl $win)) { return '이미 로그인되어 있어 제미나이를 열었습니다.' }
             if (-not (Test-GoogleLoginUrl $win)) { continue }
-            $f = [System.Windows.Automation.AutomationElement]::FocusedElement
+            # 팝업 때문에 커서가 빠져 있으면 보이는 입력 칸에 다시 놓음 (아이디 칸이 먼저)
+            $f = $AE::FocusedElement
+            if (-not $f.Current.IsPassword -and $f.Current.AutomationId -ne 'identifierId') {
+                $box = $win.FindFirst('Descendants', $isId)
+                if (-not $box -or $box.Current.IsOffscreen) { $box = $win.FindFirst('Descendants', $isPw) }
+                elseif ($typedId) { $box = $null }
+                if ($box -and -not $box.Current.IsOffscreen) { $box.SetFocus(); Start-Sleep -Milliseconds 200; $f = $AE::FocusedElement }
+            }
             if ($f.Current.IsPassword) {
                 [System.Windows.Forms.SendKeys]::SendWait('^a' + (ConvertTo-SendKeys $Password) + '{ENTER}')
                 return '비밀번호를 입력했습니다. 화면을 확인해 주세요.'
@@ -166,8 +205,18 @@ else {
     $right = New-Object System.Drawing.Rectangle(($a.X + $w), $a.Y, ($a.Width - $w), $a.Height)
 }
 function Set-WindowArea($h, $r) {
-    [void][Win]::ShowWindow($h, 9)
-    [void][Win]::MoveWindow($h, $r.X, $r.Y, $r.Width, $r.Height, $true)
+    # 크롬이 새 창을 예전 자리로 되돌리기도 해서, 연달아 세 번 제자리일 때까지 다시 놓음 (최대 약 5초)
+    $ok = 0
+    for ($i = 0; $i -lt 20 -and $ok -lt 3; $i++) {
+        if ([Win]::IsAt($h, $r.X, $r.Y, $r.Width, $r.Height)) { $ok++ }
+        else {
+            $ok = 0
+            [void][Win]::ShowWindow($h, 9)
+            [void][Win]::MoveWindow($h, $r.X, $r.Y, $r.Width, $r.Height, $true)
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($ok -lt 3) { Write-Host '    창을 제자리에 놓지 못했습니다.' }
 }
 
 Write-Host '2/4 교안 창을 여는 중...'
@@ -181,6 +230,7 @@ if ($Email) { $url += '&Email=' + [Uri]::EscapeDataString($Email) }
 $gemini = Open-ChromeWindow "--new-window `"$url`""
 if ($gemini -eq [IntPtr]::Zero) { Show-Message '제미나이 창을 열지 못했습니다.'; return }
 Set-WindowArea $gemini $right
+Set-WindowArea $slides $left
 [void][Win]::SetForegroundWindow($gemini)
 
 Write-Host '4/4 로그인하는 중... 보안 문자가 나오면 직접 입력해 주세요. (최대 3분)'
