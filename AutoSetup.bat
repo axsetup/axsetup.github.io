@@ -5,7 +5,7 @@ powershell -NoProfile -STA -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::C
 if not errorlevel 77 pause
 exit /b
 #>
-$Version        = '12-23 v4'
+$Version        = '12-23 v5'
 Write-Host "AutoSetup $Version - 시작합니다. 잘 끝나면 이 창은 저절로 닫힙니다."
 # ================= 설정 (필요하면 여기만 고치세요) =================
 $PasswordPrefix = 'Axedu'
@@ -176,6 +176,8 @@ function Invoke-GeminiLogin($h, [string]$Id, [string]$Password) {
                 elseif ($typedId) { $box = $null }
                 if ($box -and -not $box.Current.IsOffscreen) { $box.SetFocus(); Start-Sleep -Milliseconds 200; $f = $AE::FocusedElement }
             }
+            # 치기 직전에 앞 창과 구글 주소를 다시 확인 (끼어든 다른 창에 입력하지 않게)
+            if ([Win]::GetForegroundWindow() -ne $h -or -not (Test-GoogleLoginUrl $win) -or $AE::FocusedElement -ne $f) { continue }
             if ($f.Current.IsPassword) {
                 [System.Windows.Forms.SendKeys]::SendWait('^a' + (ConvertTo-SendKeys $Password) + '{ENTER}')
                 return '비밀번호를 입력했습니다. 화면을 확인해 주세요.'
