@@ -1,9 +1,12 @@
 <# : AutoSetup (single file: batch + PowerShell)
 @echo off
 set "APP_SELF=%~f0"
-start "" powershell -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:APP_SELF, [Text.Encoding]::UTF8)))"
+powershell -NoProfile -STA -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:APP_SELF, [Text.Encoding]::UTF8)))"
+if not errorlevel 77 pause
 exit /b
 #>
+$Version        = '12-23 v3'
+Write-Host "AutoSetup $Version - 시작합니다. 잘 끝나면 이 창은 저절로 닫힙니다."
 # ================= 설정 (필요하면 여기만 고치세요) =================
 $PasswordPrefix = 'Axedu'
 $DateFormat     = 'MMdd'      # 12월 21일 -> 1221  (261221 형식이면 'yyMMdd')
@@ -66,6 +69,7 @@ foreach ($k in 'HKCU:', 'HKLM:') {
     if ($v -and (Test-Path -LiteralPath $v)) { $Chrome = $v; break }
 }
 if (-not $Chrome) { Show-Message '크롬을 찾지 못했습니다.'; return }
+Write-Host '1/4 교안 폴더를 찾는 중... (파일이 많으면 조금 걸립니다)'
 $Html = Find-Lesson @(
     (Split-Path -Parent $env:APP_SELF)
     [Environment]::GetFolderPath('MyDocuments')
@@ -76,6 +80,7 @@ $Html = Find-Lesson @(
     $env:OneDrive
 ) $LessonFolder
 if (-not $Html) { Show-Message "교안 폴더를 찾지 못했습니다: $LessonFolder`n문서, 바탕화면, 다운로드 중 한 곳에 압축을 풀어 두고 다시 실행해 주세요."; return }
+Write-Host "    찾음: $Html"
 
 # 크롬에 기록된 구글 아이디 (마지막에 사용한 프로필 우선). 비밀번호 저장소는 읽지 않음
 $ProfileDir = 'Default'; $Email = ''
@@ -165,10 +170,12 @@ function Set-WindowArea($h, $r) {
     [void][Win]::MoveWindow($h, $r.X, $r.Y, $r.Width, $r.Height, $true)
 }
 
+Write-Host '2/4 교안 창을 여는 중...'
 $slides = Open-ChromeWindow ('--app=' + ([Uri]$Html).AbsoluteUri)
 if ($slides -eq [IntPtr]::Zero) { Show-Message '교안 창을 열지 못했습니다.'; return }
 Set-WindowArea $slides $left
 
+Write-Host "3/4 제미나이 창을 여는 중... (구글 아이디: $(if ($Email) { $Email } else { '없음 - 직접 입력' }))"
 $url = 'https://accounts.google.com/AccountChooser?continue=' + [Uri]::EscapeDataString('https://gemini.google.com/app')
 if ($Email) { $url += '&Email=' + [Uri]::EscapeDataString($Email) }
 $gemini = Open-ChromeWindow "--new-window `"$url`""
@@ -176,5 +183,7 @@ if ($gemini -eq [IntPtr]::Zero) { Show-Message '제미나이 창을 열지 못�
 Set-WindowArea $gemini $right
 [void][Win]::SetForegroundWindow($gemini)
 
+Write-Host '4/4 로그인하는 중... 보안 문자가 나오면 직접 입력해 주세요. (최대 3분)'
 $message = Invoke-GeminiLogin $gemini $Email ($PasswordPrefix + (Get-Date).ToString($DateFormat) + $PasswordSuffix)
-if ($message -match '못했') { Show-Message $message }
+if ($message -match '못했') { Show-Message $message; return }
+exit 77   # 끝까지 성공했다는 표시. 이 값이 아니면 창을 닫지 않고 남겨 둠
