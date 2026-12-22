@@ -1,0 +1,156 @@
+<# : AutoSetup (single file: batch + PowerShell)
+@echo off
+set "APP_SELF=%~f0"
+start "" powershell -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:APP_SELF, [Text.Encoding]::UTF8)))"
+exit /b
+#>
+# ================= 설정 (필요하면 여기만 고치세요) =================
+$PasswordPrefix = 'Axedu'
+$DateFormat     = 'MMdd'      # 12월 21일 -> 1221  (261221 형식이면 'yyMMdd')
+$Html           = Join-Path (Split-Path -Parent $env:APP_SELF) 'DS_보직장_교육_강의자료\index.html'
+# ==================================================================
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class Win {
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int t, bool r);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    public static List<IntPtr> ChromeWindows() {
+        var list = new List<IntPtr>();
+        EnumWindows(delegate (IntPtr h, IntPtr l) {
+            var s = new StringBuilder(64); GetClassName(h, s, 64);
+            if (IsWindowVisible(h) && s.ToString() == "Chrome_WidgetWin_1") {
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                try { if (System.Diagnostics.Process.GetProcessById((int)pid).ProcessName == "chrome") list.Add(h); } catch { }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+}
+'@
+[void][Win]::SetProcessDPIAware()
+
+function Show-Message([string]$Text) { [void][System.Windows.Forms.MessageBox]::Show($Text, '교안 띄우기') }
+
+$Chrome = $null
+foreach ($k in 'HKCU:', 'HKLM:') {
+    $v = (Get-ItemProperty "$k\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe" -ErrorAction SilentlyContinue).'(default)'
+    if ($v -and (Test-Path -LiteralPath $v)) { $Chrome = $v; break }
+}
+if (-not $Chrome) { Show-Message '크롬을 찾지 못했습니다.'; return }
+if (-not (Test-Path -LiteralPath $Html)) { Show-Message "교안 파일이 없습니다:`n$Html"; return }
+
+# 크롬에 기록된 구글 아이디 (마지막에 사용한 프로필 우선). 비밀번호 저장소는 읽지 않음
+$ProfileDir = 'Default'; $Email = ''
+try {
+    Add-Type -AssemblyName System.Web.Extensions
+    $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $ser.MaxJsonLength = [int]::MaxValue
+    $state = $ser.DeserializeObject([IO.File]::ReadAllText("$env:LOCALAPPDATA\Google\Chrome\User Data\Local State"))
+    $cache = $state['profile']['info_cache']
+    $names = @($state['profile']['last_used']) + @($cache.Keys)
+    foreach ($n in $names) {
+        if ($n -and $cache.ContainsKey($n) -and $cache[$n]['user_name']) { $ProfileDir = $n; $Email = $cache[$n]['user_name']; break }
+    }
+} catch {}
+
+$IdFile = Join-Path (Split-Path -Parent $env:APP_SELF) 'AutoSetup_id.txt'
+if ($Email) { Set-Content -LiteralPath $IdFile -Value $Email -Encoding UTF8 }
+elseif (Test-Path -LiteralPath $IdFile) { $Email = (Get-Content -LiteralPath $IdFile -Encoding UTF8 -TotalCount 1).Trim() }
+
+# 새로 뜬 크롬 창의 핸들을 돌려줌
+function Open-ChromeWindow([string]$Argument) {
+    $before = [Win]::ChromeWindows()
+    Start-Process -FilePath $Chrome -ArgumentList "--profile-directory=`"$ProfileDir`"", $Argument
+    for ($i = 0; $i -lt 150; $i++) {
+        Start-Sleep -Milliseconds 200
+        foreach ($h in [Win]::ChromeWindows()) { if (-not $before.Contains($h)) { return $h } }
+    }
+    return [IntPtr]::Zero
+}
+
+function ConvertTo-SendKeys([string]$s) { return ($s -replace '[+^%~(){}\[\]]', '{$0}') }
+
+# 창 안에 구글 로그인 주소가 떠 있는지 (다른 곳에 비밀번호를 입력하지 않기 위한 확인)
+function Test-GoogleLoginUrl($Window) {
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+    foreach ($e in $Window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+        $p = $null
+        if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) {
+            if ($p.Current.Value -match '^(https://)?accounts\.google\.com/') { return $true }
+        }
+    }
+    return $false
+}
+
+function Invoke-GeminiLogin($h, [string]$Id, [string]$Password) {
+    $typedId = $false; $clickedNext = $false
+    $deadline = (Get-Date).AddSeconds(180)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 700
+        try {
+            if ([Win]::GetForegroundWindow() -ne $h) { [System.Windows.Forms.SendKeys]::SendWait('%'); [void][Win]::SetForegroundWindow($h); continue }
+            $win = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+            if ($win.Current.Name -match 'Gemini' -and -not (Test-GoogleLoginUrl $win)) { return '이미 로그인되어 있어 제미나이를 열었습니다.' }
+            if (-not (Test-GoogleLoginUrl $win)) { continue }
+            $f = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if ($f.Current.IsPassword) {
+                [System.Windows.Forms.SendKeys]::SendWait('^a' + (ConvertTo-SendKeys $Password) + '{ENTER}')
+                return '비밀번호를 입력했습니다. 화면을 확인해 주세요.'
+            }
+            # "본인 인증 - 계속하려면 다시 로그인하세요" 화면: 다음 버튼 누르기 (한 번만)
+            if (-not $clickedNext -and $win.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'headingText'))).Current.Name -match '본인 인증|Verify') {
+                $next = $win.FindFirst('Descendants', (New-Object System.Windows.Automation.OrCondition(
+                    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, '다음')),
+                    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Next')))))
+                if ($next) { $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); $clickedNext = $true; continue }
+            }
+            if (-not $typedId -and $f.Current.AutomationId -eq 'identifierId') {
+                [System.Windows.Forms.SendKeys]::SendWait('^a' + (ConvertTo-SendKeys $Id) + '{ENTER}')
+                $typedId = $true
+            }
+        } catch {}
+    }
+    return '비밀번호 칸을 찾지 못했습니다. 열린 창에서 직접 로그인해 주세요.'
+}
+
+# 왼쪽 = 교안, 오른쪽 = 제미나이 (주 모니터 기준, 모니터가 2대 이상이면 양 끝 화면)
+$screens = @([System.Windows.Forms.Screen]::AllScreens | Sort-Object { $_.Bounds.X })
+if ($screens.Count -ge 2) { $left = $screens[0].WorkingArea; $right = $screens[-1].WorkingArea }
+else {
+    $a = $screens[0].WorkingArea; $w = [int]($a.Width / 2)
+    $left  = New-Object System.Drawing.Rectangle($a.X, $a.Y, $w, $a.Height)
+    $right = New-Object System.Drawing.Rectangle(($a.X + $w), $a.Y, ($a.Width - $w), $a.Height)
+}
+function Set-WindowArea($h, $r) {
+    [void][Win]::ShowWindow($h, 9)
+    [void][Win]::MoveWindow($h, $r.X, $r.Y, $r.Width, $r.Height, $true)
+}
+
+$slides = Open-ChromeWindow ('--app=' + ([Uri]$Html).AbsoluteUri)
+if ($slides -eq [IntPtr]::Zero) { Show-Message '교안 창을 열지 못했습니다.'; return }
+Set-WindowArea $slides $left
+
+$url = 'https://accounts.google.com/AccountChooser?continue=' + [Uri]::EscapeDataString('https://gemini.google.com/app')
+if ($Email) { $url += '&Email=' + [Uri]::EscapeDataString($Email) }
+$gemini = Open-ChromeWindow "--new-window `"$url`""
+if ($gemini -eq [IntPtr]::Zero) { Show-Message '제미나이 창을 열지 못했습니다.'; return }
+Set-WindowArea $gemini $right
+[void][Win]::SetForegroundWindow($gemini)
+
+$message = Invoke-GeminiLogin $gemini $Email ($PasswordPrefix + (Get-Date).ToString($DateFormat))
+if ($message -match '못했') { Show-Message $message }
