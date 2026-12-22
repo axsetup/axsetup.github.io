@@ -7,7 +7,8 @@ exit /b
 # ================= 설정 (필요하면 여기만 고치세요) =================
 $PasswordPrefix = 'Axedu'
 $DateFormat     = 'MMdd'      # 12월 21일 -> 1221  (261221 형식이면 'yyMMdd')
-$Html           = Join-Path (Split-Path -Parent $env:APP_SELF) 'DS_보직장_교육_강의자료\index.html'
+$PasswordSuffix = '!'
+$LessonFolder   = 'DS_보직장_교육_강의자료'   # 이 이름으로 시작하는 폴더를 문서·바탕화면·다운로드 등에서 찾음
 # ==================================================================
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
@@ -43,7 +44,21 @@ public static class Win {
 '@
 [void][Win]::SetProcessDPIAware()
 
-function Show-Message([string]$Text) { [void][System.Windows.Forms.MessageBox]::Show($Text, '교안 띄우기') }
+function Show-Message([string]$Text) {
+    $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }   # 다른 창 뒤에 숨지 않게
+    [void][System.Windows.Forms.MessageBox]::Show($owner, $Text, '교안 띄우기')
+    $owner.Dispose()
+}
+trap { Show-Message "오류로 멈췄습니다:`n$_"; break }
+
+# 교안 폴더의 index.html 찾기. 여러 개면 가장 최근에 고친 것 (맥에서 압축한 한글 이름도 맞도록 Normalize)
+function Find-Lesson([string[]]$Roots, [string]$Name) {
+    $Roots | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique |
+        ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -Recurse -Depth 4 -ErrorAction SilentlyContinue } |
+        Where-Object { $_.Name.Normalize().StartsWith($Name.Normalize()) } |
+        ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'index.html') -ErrorAction SilentlyContinue } |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+}
 
 $Chrome = $null
 foreach ($k in 'HKCU:', 'HKLM:') {
@@ -51,7 +66,16 @@ foreach ($k in 'HKCU:', 'HKLM:') {
     if ($v -and (Test-Path -LiteralPath $v)) { $Chrome = $v; break }
 }
 if (-not $Chrome) { Show-Message '크롬을 찾지 못했습니다.'; return }
-if (-not (Test-Path -LiteralPath $Html)) { Show-Message "교안 파일이 없습니다:`n$Html"; return }
+$Html = Find-Lesson @(
+    (Split-Path -Parent $env:APP_SELF)
+    [Environment]::GetFolderPath('MyDocuments')
+    [Environment]::GetFolderPath('Desktop')
+    "$env:USERPROFILE\Documents"
+    "$env:USERPROFILE\Desktop"
+    "$env:USERPROFILE\Downloads"
+    $env:OneDrive
+) $LessonFolder
+if (-not $Html) { Show-Message "교안 폴더를 찾지 못했습니다: $LessonFolder`n문서, 바탕화면, 다운로드 중 한 곳에 압축을 풀어 두고 다시 실행해 주세요."; return }
 
 # 크롬에 기록된 구글 아이디 (마지막에 사용한 프로필 우선). 비밀번호 저장소는 읽지 않음
 $ProfileDir = 'Default'; $Email = ''
@@ -152,5 +176,5 @@ if ($gemini -eq [IntPtr]::Zero) { Show-Message '제미나이 창을 열지 못�
 Set-WindowArea $gemini $right
 [void][Win]::SetForegroundWindow($gemini)
 
-$message = Invoke-GeminiLogin $gemini $Email ($PasswordPrefix + (Get-Date).ToString($DateFormat))
+$message = Invoke-GeminiLogin $gemini $Email ($PasswordPrefix + (Get-Date).ToString($DateFormat) + $PasswordSuffix)
 if ($message -match '못했') { Show-Message $message }
